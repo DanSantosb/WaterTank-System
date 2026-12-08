@@ -1,4 +1,3 @@
-
 package com.example.watertank
 
 import androidx.compose.runtime.*
@@ -55,10 +54,41 @@ import androidx.compose.material3.ButtonDefaults
 import com.example.watertank.ui.theme.WATERTANKTheme
 
 
-private val Azul = Color(0xFF1479D1)
-private val Fundo = Color(0xFFF4F7FB)
-private val Texto = Color(0xFF152238)
-private val Cinza = Color(0xFF718096)
+internal val Azul = Color(0xFF0D4D85)
+
+internal val Azul_Botao = Color(0xFF0F67A8)
+internal val Fundo = Color(0xFFF4F7FB)
+internal val Texto = Color(0xFF152238)
+internal val Cinza = Color(0xFF718096)
+
+// TROQUE PELAS MEDIDAS DA SUA CAIXA (os valores abaixo são apenas exemplo).
+// VAZIA: distância do sensor até o fundo.
+// CHEIA: distância do sensor até a água com a caixa cheia (deve ser menor).
+private const val DISTANCIA_CAIXA_VAZIA_CM = 100.0
+private const val DISTANCIA_CAIXA_CHEIA_CM = 25.0
+
+private const val TEMPERATURA_MAXIMA_C = 35.0
+
+// Garrafa de teste (formato de tronco de cone).
+private const val GARRAFA_DIAMETRO_INFERIOR_CM = 7.0
+private const val GARRAFA_DIAMETRO_SUPERIOR_CM = 8.0
+private const val GARRAFA_ALTURA_CM = 14.0
+
+// Distância do sensor até a água com a garrafa cheia. Ajuste conforme a montagem.
+private const val GARRAFA_DISTANCIA_CHEIA_CM = 3.0
+private const val GARRAFA_DISTANCIA_VAZIA_CM = GARRAFA_DISTANCIA_CHEIA_CM + GARRAFA_ALTURA_CM
+
+// Volume de água (mL) para um nível de 0 a 100% da altura da garrafa.
+private fun volumeGarrafaMl(percentual: Int): Int {
+    val altura = GARRAFA_ALTURA_CM * percentual.coerceIn(0, 100) / 100.0
+    val base = GARRAFA_DIAMETRO_INFERIOR_CM
+    val superficie = base +
+            (GARRAFA_DIAMETRO_SUPERIOR_CM - base) * altura / GARRAFA_ALTURA_CM
+    val volume = Math.PI * altura / 12.0 *
+            (base * base + base * superficie + superficie * superficie)
+    return Math.round(volume).toInt()
+}
+
 
 class MainActivity : ComponentActivity() {
 
@@ -75,8 +105,31 @@ class MainActivity : ComponentActivity() {
 
     private var alertas by mutableStateOf(listOf<Alerta>())
 
+    private var capacidadeLitros by mutableIntStateOf(1000)
+    private var tarifaReferencia by mutableStateOf("")
+    private var modoGarrafa by mutableStateOf(false)
+
+    private lateinit var registroConsumo: RegistroConsumo
+    private var historico by mutableStateOf(mapOf<String, Double>())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val preferencias = getSharedPreferences("watertank_config", MODE_PRIVATE)
+
+        capacidadeLitros = preferencias.getInt("capacidade_litros", 1000)
+        tarifaReferencia = preferencias.getString("tarifa_referencia", "") ?: ""
+        modoGarrafa = preferencias.getBoolean("modo_garrafa", false)
+
+        registroConsumo = RegistroConsumo(
+            getSharedPreferences("watertank_historico", MODE_PRIVATE)
+        )
+        historico = registroConsumo.porDia()
+
+        dadosCaixa = dadosCaixa.copy(
+            capacidadeLitros = capacidadeLitros,
+            consumoHojeLitros = registroConsumo.litrosHoje()?.toInt()
+        )
 
         permissaoBluetoothLauncher =
             registerForActivityResult(ActivityResultContracts.RequestPermission()) { concedida ->
@@ -92,11 +145,37 @@ class MainActivity : ComponentActivity() {
                 HomeScreen(
                     dados = dadosCaixa,
                     alertas = alertas,
+                    historico = historico,
                     statusConexao = statusConexao,
                     onConectar = { solicitarConexaoBluetooth() },
                     onDesconectar = { desconectarBluetooth() },
                     onLimparAlertasResolvidos = {
                         alertas = alertas.filter { it.ativo }
+                    },
+
+                    capacidadeLitros = capacidadeLitros,
+
+                    onCapacidadeChange = { novaCapacidade ->
+                        capacidadeLitros = novaCapacidade
+
+                        preferencias.edit()
+                            .putInt("capacidade_litros", novaCapacidade)
+                            .apply()
+
+                        selecionarMedida(garrafa = false)
+                    },
+
+                    modoGarrafa = modoGarrafa,
+                    onSelecionarGarrafa = { selecionarMedida(garrafa = true) },
+
+                    tarifaReferencia = tarifaReferencia,
+
+                    onTarifaChange = { novaTarifa ->
+                        tarifaReferencia = novaTarifa
+
+                        preferencias.edit()
+                            .putString("tarifa_referencia", novaTarifa)
+                            .apply()
                     }
                 )
             }
@@ -114,6 +193,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun selecionarMedida(garrafa: Boolean) {
+        modoGarrafa = garrafa
+
+        getSharedPreferences("watertank_config", MODE_PRIVATE)
+            .edit()
+            .putBoolean("modo_garrafa", garrafa)
+            .apply()
+
+        // Recalcula a última leitura com a nova medida.
+        val nivel = dadosCaixa.distanciaUltrassomCm?.let {
+            calcularNivelPercentual(it)
+        } ?: dadosCaixa.nivelPercentual
+
+        dadosCaixa = dadosCaixa.copy(
+            nivelPercentual = nivel,
+            capacidadeLitros = capacidadeLitros,
+            volumeAtualLitros = nivel?.let {
+                calcularVolumeLitros(it, capacidadeLitros)
+            }
+        )
+
+        avaliarAlertas(dadosCaixa)
+    }
+
+    private fun calcularNivelPercentual(
+        distancia: Double
+    ): Int? {
+
+        val vazia = if (modoGarrafa) GARRAFA_DISTANCIA_VAZIA_CM else DISTANCIA_CAIXA_VAZIA_CM
+        val cheia = if (modoGarrafa) GARRAFA_DISTANCIA_CHEIA_CM else DISTANCIA_CAIXA_CHEIA_CM
+
+        if (vazia <= cheia) {
+            return null
+        }
+
+        val percentual = (vazia - distancia) / (vazia - cheia) * 100.0
+
+        return percentual.toInt().coerceIn(0, 100)
+    }
+
+    private fun calcularVolumeLitros(
+        percentual: Int,
+        capacidade: Int
+    ): Int {
+        return (percentual * capacidade / 100f).toInt()
+    }
 
     private fun horarioAtual(): String {
         return java.text.SimpleDateFormat(
@@ -180,12 +305,12 @@ class MainActivity : ComponentActivity() {
 
     private fun avaliarAlertas(dados: DadosCaixa) {
 
-        // Temperatura acima de 35 °C
+        // Temperatura acima do limite
         atualizarAlerta(
             chave = "temperatura",
-            disparou = dados.temperatura?.let { it > 30.0 },
+            disparou = dados.temperatura?.let { it > TEMPERATURA_MAXIMA_C },
             titulo = "Água muito quente",
-            descricao = "Temperatura acima do limite de 35 °C.",
+            descricao = "Temperatura acima do limite de ${TEMPERATURA_MAXIMA_C.toInt()} °C.",
             gravidade = "Alta"
         )
 
@@ -239,6 +364,7 @@ class MainActivity : ComponentActivity() {
                 enviarSincronizacaoHorario(socket)
 
                 runOnUiThread {
+                    registroConsumo.reiniciarIntervalo()
                     statusConexao = "Conectado a WaterTank_ESP32"
                     dadosCaixa = dadosCaixa.copy(sensorConectado = true)
                 }
@@ -274,6 +400,8 @@ class MainActivity : ComponentActivity() {
 
     private fun processarLinhaBluetooth(linha: String) {
 
+        android.util.Log.d("WaterTank", "Recebido: $linha")
+
         try {
             val json = JSONObject(linha)
 
@@ -281,10 +409,27 @@ class MainActivity : ComponentActivity() {
             val tds = json.optNullableDouble("tds")
             val temperatura = json.optNullableDouble("temperatura")
             val vazao = json.optNullableDouble("vazao")
+            val totalLitros = json.optNullableDouble("total_litros")
+                ?.takeIf { it >= 0.0 }
+            val relogioMs = android.os.SystemClock.elapsedRealtime()
 
-            val nivelPercentual = json.optNullableDouble("nivel_percentual")
+            // Zero ou negativo indica falha do sensor.
+            val distancia = json.optNullableDouble("distancia_cm")
+                ?.takeIf { it > 0.0 }
+
+            val nivelRecebido = json.optNullableDouble("nivel_percentual")
                 ?.toInt()
                 ?.coerceIn(0, 100)
+
+            val nivelPercentual = distancia?.let {
+                calcularNivelPercentual(it)
+            } ?: nivelRecebido
+
+            val capacidadeAtual = capacidadeLitros
+
+            val volumeAtual = nivelPercentual?.let {
+                calcularVolumeLitros(it, capacidadeAtual)
+            }
 
             val falhas = if (json.has("falhas") && !json.isNull("falhas"))
                 json.optInt("falhas") else null
@@ -300,13 +445,20 @@ class MainActivity : ComponentActivity() {
 
             runOnUiThread {
 
+                registroConsumo.registrar(vazao, totalLitros, relogioMs)
+                historico = registroConsumo.porDia()
+
                 val novosDados = dadosCaixa.copy(
                     sensorConectado = true,
                     nivelPercentual = nivelPercentual,
+                    distanciaUltrassomCm = distancia,
+                    volumeAtualLitros = volumeAtual,
+                    capacidadeLitros = capacidadeAtual,
                     ph = ph,
                     tds = tds,
                     temperatura = temperatura,
                     vazao = vazao,
+                    consumoHojeLitros = registroConsumo.litrosHoje()?.toInt(),
                     falhas = falhas,
                     dataHora = dataHora,
                     rtcValido = rtcValido
@@ -320,8 +472,9 @@ class MainActivity : ComponentActivity() {
                 statusConexao = "Conectado a WaterTank_ESP32"
             }
 
-        } catch (_: Exception) {
-            // Ignora linhas que não sejam um JSON válido.
+        } catch (e: Exception) {
+            // Linhas que não sejam um JSON válido são ignoradas.
+            android.util.Log.w("WaterTank", "Linha inválida: $linha", e)
         }
     }
 
@@ -353,6 +506,7 @@ data class DadosCaixa(
     val nivelPercentual: Int? = null,
     val volumeAtualLitros: Int? = null,
     val capacidadeLitros: Int = 1000,
+    val distanciaUltrassomCm: Double? = null,
     val consumoHojeLitros: Int? = null,
     val sensorConectado: Boolean = false,
     val alerta: String? = null,
@@ -378,7 +532,8 @@ data class Alerta(
 
 @Composable
 fun InicioContent(
-    dados: DadosCaixa = DadosCaixa()
+    dados: DadosCaixa = DadosCaixa(),
+    modoGarrafa: Boolean = false
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -435,7 +590,7 @@ fun InicioContent(
                     modifier = Modifier.padding(20.dp)
                 ) {
                     Text(
-                        text = "NÍVEL DA CAIXA",
+                        text = if (modoGarrafa) "NÍVEL DA GARRAFA" else "NÍVEL DA CAIXA",
                         color = Cinza,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
@@ -465,7 +620,9 @@ fun InicioContent(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Text(
-                        text = if (dados.volumeAtualLitros != null) {
+                        text = if (modoGarrafa && dados.nivelPercentual != null) {
+                            "${volumeGarrafaMl(dados.nivelPercentual)} de ${volumeGarrafaMl(100)} mL"
+                        } else if (!modoGarrafa && dados.volumeAtualLitros != null) {
                             "${dados.volumeAtualLitros} de ${dados.capacidadeLitros} litros"
                         } else {
                             "Aguardando leitura do sensor..."
@@ -477,7 +634,9 @@ fun InicioContent(
                     Spacer(modifier = Modifier.height(16.dp))
 
                     Text(
-                        text = dados.alerta ?: "Aguardando informações...",
+                        text = dados.alerta
+                            ?: if (dados.nivelPercentual != null) "Nenhum alerta ativo."
+                            else "Aguardando informações...",
                         color = if (dados.alerta != null) {
                             Color(0xFFD97706)
                         } else {
@@ -581,7 +740,7 @@ fun InicioContent(
             ) {
                 Text(
                     text = dados.alerta
-                        ?: "Nenhum alerta recebido.",
+                        ?: "Nenhum alerta ativo.",
                     color = Cinza,
                     modifier = Modifier.padding(18.dp)
                 )
@@ -631,9 +790,16 @@ fun HomeScreen(
     dados: DadosCaixa,
     statusConexao: String,
     alertas: List<Alerta>,
+    historico: Map<String, Double>,
     onConectar: () -> Unit,
     onDesconectar: () -> Unit,
-    onLimparAlertasResolvidos: () -> Unit
+    onLimparAlertasResolvidos: () -> Unit,
+    capacidadeLitros: Int,
+    onCapacidadeChange: (Int) -> Unit,
+    tarifaReferencia: String,
+    onTarifaChange: (String) -> Unit,
+    modoGarrafa: Boolean,
+    onSelecionarGarrafa: () -> Unit
 ) {
     var paginaSelecionada by rememberSaveable {
         mutableIntStateOf(0)
@@ -642,15 +808,8 @@ fun HomeScreen(
         mutableStateOf("CE")
     }
 
-    var tarifaReferencia by rememberSaveable {
-        mutableStateOf("")
-    }
-
     var configuracaoSalva by rememberSaveable {
         mutableStateOf(false)
-    }
-    var capacidadeLitros by rememberSaveable {
-        mutableIntStateOf(1000)
     }
     Scaffold(
         bottomBar = {
@@ -663,35 +822,42 @@ fun HomeScreen(
                     "Alertas",
                     "Ajustes"
                 )
-
-                val simbolos = listOf("⌂", "▥", "(", "⚙")
-
                 paginas.forEachIndexed { indice, titulo ->
                     NavigationBarItem(
                         selected = paginaSelecionada == indice,
                         onClick = {
                             paginaSelecionada = indice
                         },
+
                         icon = {
-                            if (indice == 2) {
+                            val icone = when (indice) {
+                                0 -> R.drawable.casa_branca
+                                1 -> R.drawable.visualizar2
+                                2 -> R.drawable.notificacoes
+                                3 -> R.drawable.engrenagem_branca
+                                else -> null
+                            }
+
+                            if (icone != null) {
                                 Image(
-                                    painter = painterResource(id = R.drawable.icone_alerta),
-                                    contentDescription = "Alertas",
-                                    modifier = Modifier.size(23.dp),
+                                    painter = painterResource(id = icone),
+                                    contentDescription = titulo,
+                                    modifier = Modifier.size(
+                                        if (indice == 1) 21.dp else 21.dp
+                                    ),
                                     contentScale = ContentScale.Fit,
                                     colorFilter = ColorFilter.tint(Color.White)
-                                )
-                            } else {
-                                Text(
-                                    text = simbolos[indice],
-                                    fontSize = 22.sp,
-                                    modifier = Modifier.size(24.dp),
-                                    textAlign = TextAlign.Center
                                 )
                             }
                         },
                         label = {
-                            Text(titulo)
+                            Text(
+                                text = titulo,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                textAlign = TextAlign.Center
+                            )
                         },
                         alwaysShowLabel = true
                     )
@@ -706,8 +872,17 @@ fun HomeScreen(
                 .padding(padding)
         ) {
             when (paginaSelecionada) {
-                0 -> InicioContent(dados = dados.copy(capacidadeLitros = capacidadeLitros))
-                1 -> HistoricoContent()
+                0 -> InicioContent(
+                    dados = dados.copy(
+                        capacidadeLitros = capacidadeLitros,
+                        alerta = alertas.firstOrNull { it.ativo }?.titulo
+                    ),
+                    modoGarrafa = modoGarrafa
+                )
+                1 -> HistoricoContent(
+                    porDia = historico,
+                    tarifaReferencia = tarifaReferencia
+                )
                 2 -> AlertasContent(
                     alertas = alertas,
                     onLimparAlertasResolvidos = onLimparAlertasResolvidos
@@ -718,14 +893,15 @@ fun HomeScreen(
                         estadoSelecionado = it
                         configuracaoSalva = false
                     },
+
                     capacidadeLitros = capacidadeLitros,
-                    onCapacidadeChange = {
-                        capacidadeLitros = it
-                        configuracaoSalva = false
+
+                    onCapacidadeChange = { novaCapacidade ->
+                        onCapacidadeChange(novaCapacidade)
                     },
                     tarifaReferencia = tarifaReferencia,
                     onTarifaChange = {
-                        tarifaReferencia = it
+                        onTarifaChange(it)
                         configuracaoSalva = false
                     },
                     configuracaoSalva = configuracaoSalva,
@@ -734,40 +910,14 @@ fun HomeScreen(
                     },
                     statusConexao = statusConexao,
                     onConectar = onConectar,
-                    onDesconectar = onDesconectar
+                    onDesconectar = onDesconectar,
+                    modoGarrafa = modoGarrafa,
+                    onSelecionarGarrafa = onSelecionarGarrafa
                 )
             }
         }
     }
 }
-
-@Composable
-fun HistoricoContent() {
-    PaginaBase(titulo = "Histórico") {
-        Text(
-            text = "Consumo de água",
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            color = Texto
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Text(
-            text = "Aqui ficará o histórico diário, semanal e mensal.",
-            color = Cinza
-        )
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        Text("Hoje                 125 litros", color = Texto)
-        Spacer(modifier = Modifier.height(12.dp))
-        Text("Ontem               140 litros", color = Texto)
-        Spacer(modifier = Modifier.height(12.dp))
-        Text("Anteontem         118 litros", color = Texto)
-    }
-}
-
 
 @Composable
 fun AlertasContent(
@@ -782,7 +932,7 @@ fun AlertasContent(
             onClick = onLimparAlertasResolvidos,
             enabled = existemResolvidos,
             colors = ButtonDefaults.buttonColors(
-                containerColor = Color.Red,
+                containerColor = Color(0xFF990F02),
                 contentColor = Color.White
             )
         ) {
@@ -936,7 +1086,9 @@ fun ConfiguracoesContent(
     onSalvar: () -> Unit,
     statusConexao: String,
     onConectar: () -> Unit,
-    onDesconectar: () -> Unit
+    onDesconectar: () -> Unit,
+    modoGarrafa: Boolean,
+    onSelecionarGarrafa: () -> Unit
 ) {
 
     var menuAberto by rememberSaveable { mutableStateOf(false) }
@@ -944,10 +1096,9 @@ fun ConfiguracoesContent(
     var tarifaEmEdicao by rememberSaveable { mutableStateOf("") }
 
     PaginaBase(titulo = "Configurações") {
+        // A rolagem agora é feita pela PaginaBase.
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+            modifier = Modifier.fillMaxWidth()
         ) {
             Text(
                 text = "Caixa d'água",
@@ -973,7 +1124,11 @@ fun ConfiguracoesContent(
                 onExpandedChange = { menuAberto = it }
             ) {
                 OutlinedTextField(
-                    value = String.format(Locale("pt", "BR"), "%,d litros", capacidadeLitros),
+                    value = if (modoGarrafa) {
+                        "Garrafa de teste (${volumeGarrafaMl(100)} mL)"
+                    } else {
+                        String.format(Locale("pt", "BR"), "%,d litros", capacidadeLitros)
+                    },
                     onValueChange = {},
                     readOnly = true,
                     textStyle = TextStyle(color = Color.Black),
@@ -989,6 +1144,16 @@ fun ConfiguracoesContent(
                     expanded = menuAberto,
                     onDismissRequest = { menuAberto = false }
                 ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text("Garrafa de teste (${volumeGarrafaMl(100)} mL)")
+                        },
+                        onClick = {
+                            onSelecionarGarrafa()
+                            menuAberto = false
+                        }
+                    )
+
                     opcoesCapacidade.forEach { opcao ->
                         DropdownMenuItem(
                             text = {
@@ -1033,7 +1198,11 @@ fun ConfiguracoesContent(
                         tarifaEmEdicao = tarifaReferencia
                         editandoTarifa = true
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Azul_Botao,
+                        contentColor = Color.White
+                    )
                 ) {
                     Text(if (tarifaReferencia.isBlank()) "Definir tarifa" else "Alterar tarifa")
                 }
@@ -1094,6 +1263,10 @@ fun ConfiguracoesContent(
                         onSalvar()
                         editandoTarifa = false
                     },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Azul_Botao,
+                        contentColor = Color.White
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                     enabled = tarifaEmEdicao
                         .replace(',', '.')
@@ -1108,10 +1281,10 @@ fun ConfiguracoesContent(
                 Button(
                     onClick = { editandoTarifa = false },
                     modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFFD32F2F),
-                    contentColor = Color.White
-                )
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFA86A0F),
+                        contentColor = Color.White
+                    )
                 ) {
                     Text("Cancelar")
                 }
@@ -1141,7 +1314,7 @@ fun ConfiguracoesContent(
                     onClick = onDesconectar,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFD32F2F),
+                        containerColor = Color(0xFFA86A0F),
                         contentColor = Color.White
                     )
                 ) {
@@ -1150,7 +1323,11 @@ fun ConfiguracoesContent(
             } else {
                 Button(
                     onClick = onConectar,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Azul_Botao,
+                        contentColor = Color.White
+                    )
                 ) {
                     Text("Conectar ao ESP32")
                 }
@@ -1175,6 +1352,7 @@ fun PaginaBase(
         modifier = Modifier
             .fillMaxSize()
             .background(Fundo)
+            .verticalScroll(rememberScrollState())
             .padding(20.dp)
     ) {
         Text(
