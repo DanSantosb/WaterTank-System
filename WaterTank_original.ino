@@ -31,7 +31,8 @@ const char* NOME_BLUETOOTH = "WaterTank_ESP32"; // nome que vai aparecer na list
 #define PIN_TDS_PWR 25   // Saida digital - alimenta o sensor TDS so durante a leitura
 #define PIN_DS18B20 4    // Pino digital - DATA do DS18B20 (com pull-up de 4.7k)
 #define PIN_VAZAO   27   // Entrada digital com interrupcao - sensor de vazao
-#define PIN_VOLUME  
+#define PIN_TRIG   32   // HC-SR04 - TRIG
+#define PIN_ECHO   33   // HC-SR04 - ECHO com divisor de tensao
 #define PIN_RTC_CLK 18   // DS1302 - CLK (SCLK)
 #define PIN_RTC_DAT 19   // DS1302 - DAT (I/O)
 #define PIN_RTC_RST 23   // DS1302 - RST (CE)
@@ -48,7 +49,7 @@ const unsigned long INTERVALO_VAZAO_MS = 1000;   // calculo da vazao a cada 1 s
 // ---------- SENSOR DE VAZAO YF-S201 ----------
 // Frequencia (Hz) = 7,5 * vazao (L/min)  ->  ~450 pulsos por litro
 const float PULSOS_POR_LITRO = 450.0;
-const float FATOR_VAZAO = 7.5;
+const float FATOR_VAZAO = 60;
 
 volatile unsigned long contadorPulsos = 0;
 portMUX_TYPE muxVazao = portMUX_INITIALIZER_UNLOCKED;
@@ -79,6 +80,7 @@ const uint8_t FALHA_PH   = 1 << 0;
 const uint8_t FALHA_TDS  = 1 << 1;
 const uint8_t FALHA_TEMP = 1 << 2;
 const uint8_t FALHA_RTC  = 1 << 3;
+const uint8_t FALHA_NIVEL = 1 << 4;
 uint8_t falhas = 0;                  // bits de FALHA_* ativos
 
 // Quantas leituras invalidas SEGUIDAS confirmam a falha (evita alarme por um ruido isolado)
@@ -86,6 +88,7 @@ const int LIMITE_FALHAS_CONSECUTIVAS = 3;
 int contFalhaPH = 0;
 int contFalhaTDS = 0;
 int contFalhaTemp = 0;
+int contFalhaNivel = 0;
 
 // Atualiza o contador do sensor e liga/desliga o bit de falha.
 // A falha some quando uma leitura valida volta.
@@ -114,6 +117,9 @@ void registrarLeitura(uint8_t bit, int &contador, bool leituraValida, const char
 float valorPH =             0;           
 float valorTDS =            0;            
 float valorTemperatura =    25;  // °C (comeca em 25 para a compensacao do TDS)
+const int AMOSTRAS_NIVEL = 5;
+float distanciaMediaCM = 0;
+bool nivelValido = false;
 float volumeCaixaL =        0;  // volume atual de agua dentro da caixa (litros)
 float vazaoLMin =           0;  // vazao atual (L/min)
 float volumeTotalL =        0;  // litros que passaram pelo sensor de vazao no mes atual (zera a cada mes)
@@ -280,7 +286,36 @@ void lerTemperatura(){
 }
 
 void medirNivelAgua(){
-  
+  float soma = 0.0;
+  int validas = 0;
+
+  for (int i = 0; i < AMOSTRAS_NIVEL; i++) {
+    digitalWrite(PIN_TRIG, LOW);
+    delayMicroseconds(5);
+    digitalWrite(PIN_TRIG, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(PIN_TRIG, LOW);
+
+    unsigned long duracao = pulseIn(PIN_ECHO, HIGH, 40000);
+    float distancia = duracao * 0.0343f / 2.0f;
+
+    if (duracao != 0 && distancia >= 2.0f && distancia <= 400.0f) {
+      soma += distancia;
+      validas++;
+      Serial.printf("HC-SR04 leitura %d/%d: %.2f cm\n", i + 1, AMOSTRAS_NIVEL, distancia);
+    } else {
+      Serial.printf("HC-SR04 leitura %d/%d: INVALIDA\n", i + 1, AMOSTRAS_NIVEL);
+    }
+
+    if (i < AMOSTRAS_NIVEL - 1) delay(60);
+  }
+
+  nivelValido = (validas == AMOSTRAS_NIVEL);
+  registrarLeitura(FALHA_NIVEL, contFalhaNivel, nivelValido, "nivel");
+  if (nivelValido) {
+    distanciaMediaCM = soma / AMOSTRAS_NIVEL;
+  }
+  // Volume e percentual dependem das dimensoes internas da caixa.
 }
 
 // ---------- RELOGIO ----------
@@ -498,6 +533,7 @@ String descreverFalhas(){
   if (falhas & FALHA_TDS)  s += "TDS,";
   if (falhas & FALHA_TEMP) s += "TEMP,";
   if (falhas & FALHA_RTC)  s += "RTC,";
+  if (falhas & FALHA_NIVEL) s += "NIVEL,";
 
   s.remove(s.length() - 1);   // tira a ultima virgula
   return s;
@@ -523,6 +559,12 @@ void imprimirSerial(){
                 valorTemperatura, statusTemperatura(),
                 vazaoLMin,
                 descreverFalhas().c_str());
+  if (nivelValido) {
+    Serial.printf("HC-SR04 media de 5 leituras: %.2f cm | OK\n", distanciaMediaCM);
+  } else {
+    Serial.printf("HC-SR04 media: indisponivel | %s\n", (falhas & FALHA_NIVEL) ? "FALHA" : "LEITURA INVALIDA");
+  }
+  Serial.println("----------------------------------------");
 }
 
 // ---------- ENVIO VIA BLUETOOTH ----------
@@ -563,7 +605,11 @@ void enviarDadosBluetooth(){
   dados += "\"tds\":" + String(valorTDS, 2) + ",";
   dados += "\"temperatura\":" + String(valorTemperatura, 2) + ",";
   dados += "\"vazao\":" + String(vazaoLMin, 2) + ",";
-  dados += "\"falhas\":" + String(falhas);
+  dados += "\"distancia_cm\":";
+  dados += nivelValido ? String(distanciaMediaCM, 2) : String("null");
+  dados += ",\"nivel_valido\":";
+  dados += nivelValido ? "true" : "false";
+  dados += ",\"falhas\":" + String(falhas);
 
   dados += "}";
 
@@ -585,7 +631,9 @@ void setup(){
   pinMode(PIN_VAZAO, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(PIN_VAZAO), contarPulso, FALLING);
   ultimoCalculoVazao = millis();
-  //pinMode(PIN_VOLUME, INPUT);
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  digitalWrite(PIN_TRIG, LOW);
 
   // Relogio DS1302
   Rtc.Begin();
