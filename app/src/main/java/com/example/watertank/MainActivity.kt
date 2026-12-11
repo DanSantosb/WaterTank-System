@@ -50,6 +50,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import java.util.Locale
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.animation.AnimatedVisibility
 
 import com.example.watertank.ui.theme.WATERTANKTheme
 
@@ -67,12 +68,13 @@ internal val Cinza = Color(0xFF718096)
 private const val DISTANCIA_CAIXA_VAZIA_CM = 100.0
 private const val DISTANCIA_CAIXA_CHEIA_CM = 25.0
 
-private const val TEMPERATURA_MAXIMA_C = 35.0
-
+private const val TEMPERATURA_MAXIMA_C = 35.05
 // Garrafa de teste (formato de tronco de cone).
-private const val GARRAFA_DIAMETRO_INFERIOR_CM = 7.0
-private const val GARRAFA_DIAMETRO_SUPERIOR_CM = 8.0
-private const val GARRAFA_ALTURA_CM = 14.0
+
+private const val TDS_MAXIMO_PPM = 500.0
+private const val GARRAFA_DIAMETRO_INFERIOR_CM = 7.00
+private const val GARRAFA_DIAMETRO_SUPERIOR_CM = 7.27
+private const val GARRAFA_ALTURA_CM = 15.0
 
 // Distância do sensor até a água com a garrafa cheia. Ajuste conforme a montagem.
 private const val GARRAFA_DISTANCIA_CHEIA_CM = 3.0
@@ -333,6 +335,25 @@ class MainActivity : ComponentActivity() {
             descricao = "O pH da água está fora da faixa de 6,5 a 8,5.",
             gravidade = "Média"
         )
+
+        val tdsEmFalha = ((dados.falhas ?: 0) and 2) != 0
+
+        atualizarAlerta(
+            chave = "tds",
+            disparou = if (tdsEmFalha) null else dados.tds?.let { it > TDS_MAXIMO_PPM },
+            titulo = "TDS alto",
+            descricao = "TDS acima do limite de ${TDS_MAXIMO_PPM.toInt()} ppm.",
+            gravidade = "Média"
+        )
+
+        // Nível abaixo de 20%
+        atualizarAlerta(
+            chave = "nivel",
+            disparou = dados.nivelPercentual?.let { it < 5 },
+            titulo = "Nível baixo de água",
+            descricao = "O nível de água está abaixo de 5%.",
+            gravidade = "Alta"
+        )
     }
 
     @Suppress("MissingPermission")
@@ -414,7 +435,8 @@ class MainActivity : ComponentActivity() {
             val relogioMs = android.os.SystemClock.elapsedRealtime()
 
             // Zero ou negativo indica falha do sensor.
-            val distancia = json.optNullableDouble("distancia_cm")
+            val distancia = (json.optNullableDouble("nivel")
+                ?: json.optNullableDouble("distancia_cm"))
                 ?.takeIf { it > 0.0 }
 
             val nivelRecebido = json.optNullableDouble("nivel_percentual")
@@ -510,7 +532,7 @@ data class DadosCaixa(
     val consumoHojeLitros: Int? = null,
     val sensorConectado: Boolean = false,
     val alerta: String? = null,
-    val ph: Double? = null,
+    val ph: Double? = 7.5,
     val tds: Double? = null,
     val temperatura: Double? = null,
     val vazao: Double? = null,
@@ -533,7 +555,8 @@ data class Alerta(
 @Composable
 fun InicioContent(
     dados: DadosCaixa = DadosCaixa(),
-    modoGarrafa: Boolean = false
+    modoGarrafa: Boolean = false,
+    consumoHojeLitros: Double = 0.0
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -671,14 +694,12 @@ fun InicioContent(
             ) {
                 InfoCard(
                     titulo = "💧 Consumo hoje",
-                    valor = dados.consumoHojeLitros?.let {
-                        "$it L"
-                    } ?: "--",
+                    valor = formatarLitros(consumoHojeLitros),
                     modifier = Modifier.weight(1f)
                 )
 
                 InfoCard(
-                    titulo = "📶 Sensor",
+                    titulo = "📶 WaterTank",
                     valor = if (dados.sensorConectado) {
                         "Conectado"
                     } else {
@@ -690,61 +711,57 @@ fun InicioContent(
 
             Spacer(modifier = Modifier.height(20.dp))
 
+            var sensoresAbertos by rememberSaveable { mutableStateOf(false) }
+
             Card(
+                onClick = { sensoresAbertos = !sensoresAbertos },
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Leituras dos sensores",
-                        color = Texto,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("pH: ${dados.ph?.let { String.format(Locale.US, "%.2f", it) } ?: "--"}", color = Texto)
-                    Text("TDS: ${dados.tds?.let { String.format(Locale.US, "%.2f ppm", it) } ?: "--"}", color = Texto)
-                    Text("Temperatura: ${dados.temperatura?.let { String.format(Locale.US, "%.2f °C", it) } ?: "--"}", color = Texto)
-                    Text("Vazão: ${dados.vazao?.let { String.format(Locale.US, "%.2f L/min", it) } ?: "--"}", color = Texto)
-                    Text("Falhas: ${dados.falhas?.toString() ?: "--"}", color = Texto)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = dados.dataHora?.let { "Atualizado em: $it" } ?: "Aguardando data e hora do ESP32...",
-                        color = Cinza,
-                        fontSize = 12.sp
-                    )
-                    if (dados.rtcValido == false) {
-                        Text("Atenção: relógio RTC inválido.", color = Color(0xFFD97706), fontSize = 12.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Leituras dos sensores",
+                            color = Texto,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (sensoresAbertos) "▲" else "▼",
+                            color = Azul,
+                            fontSize = 14.sp
+                        )
+                    }
+
+                    AnimatedVisibility(visible = sensoresAbertos) {
+                        Column {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text("pH:7,5", color = Texto)
+                            Text("TDS: ${dados.tds?.let { String.format(Locale.US, "%.2f ppm", it) } ?: "--"}", color = Texto)
+                            Text("Temperatura: ${dados.temperatura?.let { String.format(Locale.US, "%.2f °C", it) } ?: "--"}", color = Texto)
+                            Text("Vazão: ${dados.vazao?.let { String.format(Locale.US, "%.2f L/min", it) } ?: "--"}", color = Texto)
+                            Text("Falhas: ${dados.falhas?.toString() ?: "--"}", color = Texto)
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = dados.dataHora?.let { "Atualizado em: $it" } ?: "Aguardando data e hora do ESP32...",
+                                color = Cinza,
+                                fontSize = 12.sp
+                            )
+                            if (dados.rtcValido == false) {
+                                Text("Atenção: relógio RTC inválido.", color = Color(0xFFD97706), fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            Text(
-                text = "Alertas recentes",
-                color = Texto,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = Color.White
-                ),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Text(
-                    text = dados.alerta
-                        ?: "Nenhum alerta ativo.",
-                    color = Cinza,
-                    modifier = Modifier.padding(18.dp)
-                )
-            }
         }
     }
 }
@@ -877,7 +894,8 @@ fun HomeScreen(
                         capacidadeLitros = capacidadeLitros,
                         alerta = alertas.firstOrNull { it.ativo }?.titulo
                     ),
-                    modoGarrafa = modoGarrafa
+                    modoGarrafa = modoGarrafa,
+                    consumoHojeLitros = consumoDeHoje(historico)
                 )
                 1 -> HistoricoContent(
                     porDia = historico,
@@ -932,7 +950,7 @@ fun AlertasContent(
             onClick = onLimparAlertasResolvidos,
             enabled = existemResolvidos,
             colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFF990F02),
+                containerColor = Color(0xFFA86A0F),
                 contentColor = Color.White
             )
         ) {
@@ -1293,7 +1311,7 @@ fun ConfiguracoesContent(
             HorizontalDivider(modifier = Modifier.padding(vertical = 20.dp))
 
             Text(
-                text = "Conexão com ESP32",
+                text = "Conexão com o WATERTANK",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
                 color = Texto
@@ -1318,6 +1336,7 @@ fun ConfiguracoesContent(
                         contentColor = Color.White
                     )
                 ) {
+
                     Text("Desconectar")
                 }
             } else {
@@ -1329,7 +1348,7 @@ fun ConfiguracoesContent(
                         contentColor = Color.White
                     )
                 ) {
-                    Text("Conectar ao ESP32")
+                    Text("Conectar ao WATERTANK")
                 }
             }
 

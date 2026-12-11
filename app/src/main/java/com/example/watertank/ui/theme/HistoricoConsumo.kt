@@ -1,10 +1,12 @@
 package com.example.watertank
 
 import android.content.SharedPreferences
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -12,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 // Sem "total_litros", intervalos maiores que isso entre leituras são ignorados.
@@ -83,8 +86,7 @@ class RegistroConsumo(private val prefs: SharedPreferences) {
 
 data class ResumoMes(
     val litros: Double,
-    val previsaoLitros: Double,
-    val litrosMesAnterior: Double?,
+    // Todos os dias do mês até hoje (dias sem consumo valem 0), do mais recente ao mais antigo.
     val dias: List<Pair<String, Double>>
 )
 
@@ -94,41 +96,25 @@ fun resumirMes(
 ): ResumoMes {
     val dataHoje = chaveData(hoje)
     val mesAtual = dataHoje.take(7)
+    val diaHoje = hoje.get(Calendar.DAY_OF_MONTH)
 
-    val dias = porDia
-        .filterKeys { it.startsWith(mesAtual) && it <= dataHoje }
-        .toList()
-        .sortedByDescending { it.first }
+    val dias = (diaHoje downTo 1).map { dia ->
+        val chave = String.format(Locale.US, "%s-%02d", mesAtual, dia)
+        chave to (porDia[chave] ?: 0.0)
+    }
 
     val litros = dias.sumOf { it.second }
 
-    // Média diária desde o primeiro registro do mês x total de dias do mês.
-    val previsao = if (dias.isEmpty()) {
-        0.0
-    } else {
-        val primeiroDia = dias.last().first.takeLast(2).toInt()
-        val diasDecorridos = hoje.get(Calendar.DAY_OF_MONTH) - primeiroDia + 1
-        litros / diasDecorridos * hoje.getActualMaximum(Calendar.DAY_OF_MONTH)
-    }
-
-    val anterior = (hoje.clone() as Calendar).apply {
-        set(Calendar.DAY_OF_MONTH, 1)
-        add(Calendar.MONTH, -1)
-    }
-    val mesAnterior = chaveData(anterior).take(7)
-    val diasAnteriores = porDia.filterKeys { it.startsWith(mesAnterior) }
-
-    return ResumoMes(
-        litros = litros,
-        previsaoLitros = previsao,
-        litrosMesAnterior = if (diasAnteriores.isEmpty()) null else diasAnteriores.values.sum(),
-        dias = dias
-    )
+    return ResumoMes(litros = litros, dias = dias)
 }
+
+// Litros consumidos hoje (mesmo valor usado no Histórico).
+fun consumoDeHoje(porDia: Map<String, Double>): Double =
+    porDia[chaveData(Calendar.getInstance())] ?: 0.0
 
 private val brasil = Locale("pt", "BR")
 
-private fun formatarLitros(litros: Double): String =
+internal fun formatarLitros(litros: Double): String =
     String.format(brasil, if (litros < 100) "%,.2f L" else "%,.0f L", litros)
 
 // Tarifa em R$ por m³ (1 m³ = 1000 litros).
@@ -141,87 +127,175 @@ fun HistoricoContent(
     porDia: Map<String, Double>,
     tarifaReferencia: String
 ) {
+    var mostrandoMes by rememberSaveable { mutableStateOf(false) }
+
     val tarifa = tarifaReferencia.replace(',', '.').toDoubleOrNull()
     val resumo = resumirMes(porDia)
 
-    PaginaBase(titulo = "Histórico") {
+    if (mostrandoMes) {
+        // O botão "voltar" do Android também fecha esta tela.
+        BackHandler { mostrandoMes = false }
 
-        if (resumo.dias.isEmpty()) {
-            Text("Nenhum consumo registrado neste mês.", color = Cinza)
-        } else {
-            CartaoResumo(
+        MesContent(
+            resumo = resumo,
+            tarifa = tarifa,
+            onVoltar = { mostrandoMes = false }
+        )
+    } else {
+        val litrosHoje = resumo.dias.firstOrNull()?.second ?: 0.0
+
+        PaginaBase(titulo = "Histórico") {
+
+            CartaoConsumo(
+                titulo = "CONSUMO DE HOJE",
+                litros = litrosHoje,
+                custo = formatarCusto(litrosHoje, tarifa)
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            CartaoConsumo(
                 titulo = "CONSUMO DO MÊS",
                 litros = resumo.litros,
-                custo = formatarCusto(resumo.litros, tarifa)
+                custo = formatarCusto(resumo.litros, tarifa),
+                rodape = "Toque para ver todos os dias  ›",
+                onClick = { mostrandoMes = true }
             )
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            CartaoResumo(
-                titulo = "PREVISÃO ATÉ O FIM DO MÊS",
-                litros = resumo.previsaoLitros,
-                custo = formatarCusto(resumo.previsaoLitros, tarifa)
+            Text(
+                text = "Estimativa simples (consumo x tarifa). A conta real pode incluir " +
+                        "faixas de consumo, valor mínimo, esgoto e outras taxas.",
+                color = Cinza,
+                fontSize = 12.sp
             )
         }
+    }
+}
 
-        resumo.litrosMesAnterior?.let {
-            Spacer(modifier = Modifier.height(12.dp))
-            CartaoResumo(
-                titulo = "MÊS ANTERIOR",
-                litros = it,
-                custo = formatarCusto(it, tarifa)
-            )
+@Composable
+private fun MesContent(
+    resumo: ResumoMes,
+    tarifa: Double?,
+    onVoltar: () -> Unit
+) {
+    val nomeMes = SimpleDateFormat("MMMM 'de' yyyy", brasil)
+        .format(Date())
+        .replaceFirstChar { it.uppercase() }
+
+    val maior = resumo.dias.maxOfOrNull { it.second }?.coerceAtLeast(0.01) ?: 1.0
+
+    PaginaBase(titulo = nomeMes) {
+
+        TextButton(onClick = onVoltar) {
+            Text("‹  Voltar", color = Azul, fontWeight = FontWeight.SemiBold)
         }
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        CartaoConsumo(
+            titulo = "CONSUMO DO MÊS",
+            litros = resumo.litros,
+            custo = formatarCusto(resumo.litros, tarifa)
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
         Text(
-            text = "Estimativa simples (consumo x tarifa). A conta real pode incluir " +
-                    "faixas de consumo, valor mínimo, esgoto e outras taxas.",
+            text = "Valor estimado com o consumo dos dias que já ocorreram neste mês.",
             color = Cinza,
             fontSize = 12.sp
         )
 
-        if (resumo.dias.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
-            Text(
-                text = "Consumo por dia",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = Texto
-            )
+        Text(
+            text = "Consumo por dia",
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            color = Texto
+        )
 
-            resumo.dias.forEach { (data, litros) ->
+        Spacer(modifier = Modifier.height(8.dp))
+
+        resumo.dias.forEachIndexed { indice, (data, litros) ->
+            Column(modifier = Modifier.padding(vertical = 8.dp)) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     // "2026-12-08" -> "08/12"
-                    Text("${data.substring(8, 10)}/${data.substring(5, 7)}", color = Texto)
-                    Text(formatarLitros(litros), color = Texto)
+                    val dia = "${data.substring(8, 10)}/${data.substring(5, 7)}"
+
+                    Text(
+                        text = if (indice == 0) "$dia  ·  Hoje" else dia,
+                        color = Texto,
+                        fontWeight = if (indice == 0) FontWeight.Bold else FontWeight.Normal
+                    )
+                    Text(
+                        text = formatarLitros(litros),
+                        color = if (litros > 0.0) Texto else Cinza
+                    )
                 }
-                HorizontalDivider()
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                LinearProgressIndicator(
+                    progress = { (litros / maior).toFloat().coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp),
+                    color = Azul,
+                    trackColor = Color(0xFFE3EDF7)
+                )
             }
         }
     }
 }
 
 @Composable
-private fun CartaoResumo(titulo: String, litros: Double, custo: String) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-        elevation = CardDefaults.cardElevation(2.dp)
-    ) {
+private fun CartaoConsumo(
+    titulo: String,
+    litros: Double,
+    custo: String,
+    rodape: String? = null,
+    onClick: (() -> Unit)? = null
+) {
+    val conteudo: @Composable ColumnScope.() -> Unit = {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(titulo, color = Cinza, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             Spacer(modifier = Modifier.height(6.dp))
             Text(formatarLitros(litros), color = Azul, fontSize = 28.sp, fontWeight = FontWeight.Bold)
             Text(custo, color = Texto, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+
+            if (rodape != null) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(rodape, color = Azul, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
+    }
+
+    val cores = CardDefaults.cardColors(containerColor = Color.White)
+    val forma = RoundedCornerShape(16.dp)
+    val sombra = CardDefaults.cardElevation(2.dp)
+
+    if (onClick != null) {
+        Card(
+            onClick = onClick,
+            modifier = Modifier.fillMaxWidth(),
+            shape = forma,
+            colors = cores,
+            elevation = sombra,
+            content = conteudo
+        )
+    } else {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = forma,
+            colors = cores,
+            elevation = sombra,
+            content = conteudo
+        )
     }
 }
